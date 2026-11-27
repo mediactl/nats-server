@@ -8107,6 +8107,83 @@ func TestFileStoreFilteredPendingPSIMFirstBlockUpdate(t *testing.T) {
 	})
 }
 
+// When the only message left for a subject is in its last block, a stale fblk
+// must not have us load every block in between. This is the state a rollup
+// (or any purge that keeps the last message) leaves, e.g. each update of an
+// object store's metadata record.
+func TestFileStoreFilteredPendingPSIMFirstBlockMissChecksLastBlock(t *testing.T) {
+	sd := t.TempDir()
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: sd, BlockSize: 512},
+		StreamConfig{Name: "zzz", Subjects: []string{"foo.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	msg := []byte("hello")
+	fs.StoreMsg("foo.baz", nil, msg, 0)
+	for i := 0; i < 1000; i++ {
+		fs.StoreMsg("foo.foo", nil, msg, 0)
+	}
+	// The new message for the subject, then remove the previous one, as a rollup does.
+	fs.StoreMsg("foo.baz", nil, msg, 0)
+	purged, err := fs.PurgeEx("foo.baz", 0, 1)
+	require_NoError(t, err)
+	require_Equal(t, purged, 1)
+
+	nblks := fs.numMsgBlocks()
+	require_True(t, nblks > 80)
+	fs.mu.RLock()
+	psi, ok := fs.psim.Find([]byte("foo.baz"))
+	fs.mu.RUnlock()
+	require_True(t, ok)
+	require_Equal(t, psi.total, 1)
+	require_Equal(t, psi.fblk, 1)
+	require_Equal(t, psi.lblk, uint32(nblks))
+
+	// Drop the per-subject state of every block, as if they had been idle.
+	fs.mu.RLock()
+	for _, mb := range fs.blks {
+		mb.mu.Lock()
+		mb.fss = nil
+		mb.mu.Unlock()
+	}
+	fs.mu.RUnlock()
+
+	var ss SimpleState
+	fs.mu.RLock()
+	err = fs.numFilteredPending("foo.baz", &ss)
+	fs.mu.RUnlock()
+	require_NoError(t, err)
+	require_Equal(t, ss.Msgs, 1)
+	require_Equal(t, ss.First, 1002)
+
+	// Only the first and the last block should have been loaded.
+	var loaded int
+	fs.mu.RLock()
+	for _, mb := range fs.blks {
+		mb.mu.RLock()
+		if !mb.fssNotLoaded() {
+			loaded++
+		}
+		mb.mu.RUnlock()
+	}
+	fs.mu.RUnlock()
+	require_Equal(t, loaded, 2)
+
+	// And fblk is corrected to the last block.
+	checkFor(t, time.Second, 100*time.Millisecond, func() error {
+		fs.mu.RLock()
+		psi, ok = fs.psim.Find([]byte("foo.baz"))
+		fblk := psi.fblk
+		fs.mu.RUnlock()
+		require_True(t, ok)
+		if fblk != uint32(nblks) {
+			return fmt.Errorf("fblk should be %d, still %d", nblks, fblk)
+		}
+		return nil
+	})
+}
+
 func TestFileStoreWildcardFilteredPendingPSIMFirstBlockUpdate(t *testing.T) {
 	sd := t.TempDir()
 	fs, err := newFileStore(
