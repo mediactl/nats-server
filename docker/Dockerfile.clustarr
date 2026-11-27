@@ -1,0 +1,32 @@
+# The image mediactl/clustarr runs while this fork carries a fix upstream has
+# not released: the server alone on scratch, as the official `nats` image is.
+#
+#   docker buildx build -f docker/Dockerfile.clustarr \
+#     --platform linux/amd64,linux/arm64 \
+#     --build-arg GIT_COMMIT=$(git rev-parse --short HEAD) \
+#     -t ghcr.io/mediactl/nats-server:<upstream version>-clustarr.<n> --push .
+#
+# The version the server reports stays upstream's (server.VERSION): peers and
+# clients compare it. The commit is what tells this build apart (`/varz`
+# git_commit, `nats-server --version`).
+FROM --platform=$BUILDPLATFORM golang:1.26 AS build
+
+ARG TARGETOS
+ARG TARGETARCH
+ARG GIT_COMMIT
+
+ENV GOOS=$TARGETOS GOARCH=$TARGETARCH CGO_ENABLED=0
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN go build -trimpath -buildvcs=false \
+      -ldflags "-w -X github.com/nats-io/nats-server/v2/server.gitCommit=${GIT_COMMIT}" \
+      -o /out/nats-server .
+
+FROM scratch
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=build /out/nats-server /nats-server
+EXPOSE 4222 6222 8222
+ENTRYPOINT ["/nats-server"]
