@@ -3982,7 +3982,21 @@ func (fs *fileStore) numFilteredPendingWithLast(filter string, last bool, ss *Si
 		// Hold this outside loop for psim fblk updates when done.
 		i := start + 1
 		var fmb *msgBlock
-		for ; i <= stop; i++ {
+		// Before walking every block in between, check the last block. If it
+		// holds all the messages this subject has left, the first one is there.
+		// This is what a rollup or a purge that keeps the last message leaves
+		// behind: fblk still points at the block the previous message was
+		// removed from, and the walk would load every block written since.
+		if !wc && stop > start {
+			if lmb := fs.bim[stop]; lmb != nil {
+				if t, f, _, err := lmb.filteredPending(filter, wc, 0); err != nil {
+					return err
+				} else if f > 0 && t == ss.Msgs {
+					ss.First, i, fmb = f, stop, lmb
+				}
+			}
+		}
+		for ; ss.First == 0 && i <= stop; i++ {
 			mb := fs.bim[i]
 			if mb == nil {
 				continue
